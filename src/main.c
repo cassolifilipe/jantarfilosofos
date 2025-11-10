@@ -1,346 +1,222 @@
 /*
-<<<<<<< HEAD
- * MESTRE - Semáforo de Pedestres (Versão Reativa Sincronizada)
- *
- * Mapeamento de Pinos:
- * - led0: LED Verde (Pedestre)
- * - led2: LED Vermelho (Pedestre)
- * - PTA1: Botão de Pedestre (Input)
- * - PTA2: Sinal para ESCRAVO (Output)
- *
- * Lógica de Sinal (PTA2):
- * - PTA2 = 0 (LOW): Escravo (Veículo) deve estar VERDE. (3s)
- * - PTA2 = 1 (HIGH): Escravo (Veículo) deve estar AMARELO (1s) ou VERMELHO (4s).
-=======
- * Semáforo de Pedestres com Ciclo Automático e Botão de Interrupção
- * Placa: FRDM-KL25Z
- *
- * Mapeamento de Pinos:
- * - led0: LED Verde
- * - led2: LED "Vermelho" (AZUL na placa, conforme código original)
- * - PTA1: Botão de Pedestre (Configurado manualmente)
- *
- * Modo Normal (Ciclo Automático):
- * - Verde: 4s ligado
- * - Vermelho/Azul: 4s ligado
- * - Repete...
- *
- * Botão (durante o Vermelho/Azul):
- * - 1. Espera 1s (com led Vermelho/Azul ainda aceso)
- * - 2. Interrompe o restante do tempo e vai para o Verde.
- *
- * Botão (durante o Verde):
- * - Ignorado. Não faz absolutamente nada.
- *
- * Modo Noturno:
- * - Verde: Desligado
- * - Vermelho/Azul: Pisca (1s ligado, 1s desligado)
->>>>>>> 79cfe0154501f4a8131ffa3cb22fd4c64d497564
- */
-
+* ALMOÇO DOS CIENTISTAS (Solução com Mutex por Hashi)
+*
+* - Cada hashi é um k_mutex.
+* - Para comer, o cientista deve dar 'lock' em dois mutexes.
+* - RISCO DE DEADLOCK: Se todos pegarem o hashi da esquerda
+* primeiro,
+* ninguém consegue pegar o da direita.
+*
+* - SOLUÇÃO: Quebra de simetria. O último cientista
+* (ID 4) pega o hashi da DIREITA primeiro.
+*/
 
 #include <zephyr/kernel.h>
-#include <zephyr/drivers/gpio.h>
-#include <zephyr/logging/log.h>
+#include <zephyr/sys/printk.h>
 
-<<<<<<< HEAD
-LOG_MODULE_REGISTER(semaforo_pedestre_mestre, LOG_LEVEL_DBG);
+#define NUM_JANTADORES 5
+#define TAM_STACK 1024
+#define PRIORIDADE_JANTADOR 5
+#define MAX_REFEICOES 3
 
-/* 1. Definição dos LEDs (Usando DT) */
-static const struct gpio_dt_spec led_green = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
-static const struct gpio_dt_spec led_red = GPIO_DT_SPEC_GET(DT_ALIAS(led2), gpios);
-
-/* 2. Definição Manual (Porta A) */
-=======
-LOG_MODULE_REGISTER(semaforo_pedestre, LOG_LEVEL_DBG);
-
-/* 1. Definição dos LEDs (Usando DT) */
-static const struct gpio_dt_spec led_green = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
-// Usando 'led2' (LED AZUL) conforme o seu código original
-static const struct gpio_dt_spec led_red = GPIO_DT_SPEC_GET(DT_ALIAS(led2), gpios);
-
-
-/* 2. Definição Manual do Botão (PTA1) - Sem Overlay */
->>>>>>> 79cfe0154501f4a8131ffa3cb22fd4c64d497564
-const struct device *gpioa_dev = DEVICE_DT_GET(DT_NODELABEL(gpioa));
-#define BUTTON_PIN 1           // PTA1 (Input)
-#define MASTER_SIGNAL_PIN 2    // PTA2 (Output)
-static struct gpio_callback button_cb_data;
-
-<<<<<<< HEAD
-/* 3. Semáforo para sinalizar o evento do botão */
-K_SEM_DEFINE(button_sem, 0, 1); 
-
-/* 4. Flag de Controle do Modo Noturno (Não implementado na lógica reativa) */
-// static volatile bool g_night_mode = false;
-
-/* 5. Estados da Máquina */
-enum state {
-    STATE_VEHICLE_GREEN,   // Veículo pode passar (Pedestre Vermelho)
-    STATE_VEHICLE_YELLOW,  // Transição (Pedestre Vermelho)
-    STATE_PEDESTRIAN_GREEN // Pedestre pode passar (Veículo Vermelho)
+static const char *NOMES_JANTADORES[NUM_JANTADORES] = {
+"Newton", "Einstein", "Curie", "Tesla", "Maxwell"
 };
 
-/* 6. Função de Callback (ISR) do Botão */
-void button_pressed_callback(const struct device *dev, struct gpio_callback *cb, uint32_t pins)
-{
-    // A ISR apenas sinaliza.
-    k_sem_give(&button_sem);
-}
+/*
+* CORREÇÃO: A definição da struct foi movida para ANTES
+* de ser usada.
+*/
+/* Estrutura de dados para cada jantador (simplificada) */
+typedef struct {
+int id;
+const char *nome;
+int refeicoes_feitas;
+} struct_jantador;
 
-/* 7. Função Main (Controladora da Máquina de Estados) */
-=======
-
-/* 3. Semáforo para sinalizar o evento do botão */
-K_SEM_DEFINE(button_sem, 0, 1); // Inicia "vazio" (0, com limite de 1
-
-
-/* 4. Flag de Controle do Modo Noturno */
-static volatile bool g_night_mode = false;
-
-
-/* 5. Estados da Máquina */
-enum state {
-    STATE_GREEN,
-    STATE_RED,
-    STATE_NIGHT_BLINK
-};
-
+/* Globais */
+static struct_jantador g_jantadores[NUM_JANTADORES];
+static atomic_t g_jantadores_satisfeitos = ATOMIC_INIT(0);
 
 /*
- * 6. Função de Callback (ISR) do Botão
- */
-void button_pressed_callback(const struct device *dev, struct gpio_callback *cb, uint32_t pins)
+* PRIMITIVO DE SINCRONIZAÇÃO:
+* Um array de mutexes, onde cada mutex representa UM hashi.
+*/
+static struct k_mutex g_mutex_hashis[NUM_JANTADORES];
+
+/* Stacks e TIDs */
+K_THREAD_STACK_ARRAY_DEFINE(stacks_jantadores, NUM_JANTADORES, TAM_STACK);
+static struct k_thread threads_jantadores[NUM_JANTADORES];
+
+/* Macros de vizinhos */
+#define HASHI_ESQUERDA(i) (i)
+#define HASHI_DIREITA(i) (((i) + 1) % NUM_JANTADORES)
+
+/**
+* @brief Ação de pegar os hashis (Mutexes)
+*
+* IMPLEMENTA A PREVENÇÃO DE DEADLOCK:
+* O último cientista (id == NUM_JANTADORES - 1) pega
+* o hashi da DIREITA primeiro.
+* Todos os outros pegam o da ESQUERDA primeiro.
+*/
+static void tentar_comer(int id)
 {
-    // A ISR apenas sinaliza. A lógica de "o que fazer"
-    // depende do estado atual (STATE_GREEN ou STATE_RED).
-    if (!g_night_mode) {
-        k_sem_give(&button_sem);
-    }
+int hashi_esq = HASHI_ESQUERDA(id);
+int hashi_dir = HASHI_DIREITA(id);
+
+printk(" -> %s quer comer. (Precisa dos hashis %d e %d)\n",
+g_jantadores[id].nome, hashi_esq, hashi_dir);
+
+if (id == (NUM_JANTADORES - 1)) {
+/*
+* ESTRATÉGIA ANTI-DEADLOCK (Cientista "Canhoto")
+* Pega o da DIREITA primeiro
+*/
+printk(" [%s] (Anti-deadlock) Tenta pegar hashi DIREITO (%d)\n",
+g_jantadores[id].nome, hashi_dir);
+k_mutex_lock(&g_mutex_hashis[hashi_dir], K_FOREVER);
+printk(" [%s] ✓ Pegou hashi DIREITO (%d)\n",
+g_jantadores[id].nome, hashi_dir);
+
+k_msleep(50); // Força uma pequena espera para expor race conditions
+
+printk(" [%s] Tenta pegar hashi ESQUERDO (%d)\n",
+g_jantadores[id].nome, hashi_esq);
+k_mutex_lock(&g_mutex_hashis[hashi_esq], K_FOREVER);
+printk(" [%s] ✓ Pegou hashi ESQUERDO (%d)\n",
+g_jantadores[id].nome, hashi_esq);
+
+} else {
+/*
+* ESTRATÉGIA PADRÃO (Cientista "Destro")
+* Pega o da ESQUERDA primeiro
+*/
+printk(" [%s] Tenta pegar hashi ESQUERDO (%d)\n",
+g_jantadores[id].nome, hashi_esq);
+k_mutex_lock(&g_mutex_hashis[hashi_esq], K_FOREVER);
+printk(" [%s] ✓ Pegou hashi ESQUERDO (%d)\n",
+g_jantadores[id].nome, hashi_esq);
+
+k_msleep(50); // Força uma pequena espera para expor race conditions
+
+printk(" [%s] Tenta pegar hashi DIREITO (%d)\n",
+g_jantadores[id].nome, hashi_dir);
+k_mutex_lock(&g_mutex_hashis[hashi_dir], K_FOREVER);
+printk(" [%s] ✓ Pegou hashi DIREITO (%d)\n",
+g_jantadores[id].nome, hashi_dir);
 }
 
+printk(" [%s] CONSEGUIU! Pegou ambos os hashis. \n",
+g_jantadores[id].nome);
+}
 
-/*
- * 7. Função Main (Controladora da Máquina de Estados)
- */
->>>>>>> 79cfe0154501f4a8131ffa3cb22fd4c64d497564
+/**
+* @brief Ação de soltar os hashis (Mutexes)
+* A ordem de 'unlock' não importa
+*/
+static void liberar_hashis(int id)
+{
+int hashi_esq = HASHI_ESQUERDA(id);
+int hashi_dir = HASHI_DIREITA(id);
+
+printk(" <- %s terminou de comer. Liberando hashis %d e %d\n",
+g_jantadores[id].nome, hashi_esq, hashi_dir);
+
+k_mutex_unlock(&g_mutex_hashis[hashi_esq]);
+k_mutex_unlock(&g_mutex_hashis[hashi_dir]);
+}
+
+/* Funções de simulação (pensar/comer) */
+static void simular_pensamento(int id)
+{
+printk("\n ... %s está pensando ...\n", g_jantadores[id].nome);
+k_msleep(800 + (k_cycle_get_32() % 300));
+}
+
+static void simular_refeicao(int id)
+{
+g_jantadores[id].refeicoes_feitas++;
+printk("\n *** %s está COMENDO (Refeição %d/%d) ***\n",
+g_jantadores[id].nome,
+g_jantadores[id].refeicoes_feitas,
+MAX_REFEICOES);
+k_msleep(1000 + (k_cycle_get_32() % 300));
+}
+
+/* Ciclo de vida */
+static void ciclo_de_vida_jantador(void *arg1, void *arg2, void *arg3)
+{
+int id = (int)(intptr_t)arg1;
+
+for (int i = 0; i < MAX_REFEICOES; i++) {
+simular_pensamento(id);
+tentar_comer(id);
+simular_refeicao(id);
+liberar_hashis(id);
+}
+
+printk("\n >>> %s TERMINOU! (Satisfeito) <<<\n\n",
+g_jantadores[id].nome);
+atomic_inc(&g_jantadores_satisfeitos);
+}
+
+/* Thread Monitora */
+static void thread_monitora(void *a, void *b, void *c)
+{
+while (atomic_get(&g_jantadores_satisfeitos) < NUM_JANTADORES) {
+k_msleep(4000);
+printk("\n--- STATUS CHECK ---\n");
+for (int i = 0; i < NUM_JANTADORES; i++) {
+printk(" [%s] \t(Refeições: %d/%d)\n",
+g_jantadores[i].nome,
+g_jantadores[i].refeicoes_feitas,
+MAX_REFEICOES);
+}
+printk("--------------------\n\n");
+}
+printk("\n*** TODOS OS CIENTISTAS ALMOÇARAM (Solução Mutex) ***\n");
+}
+
+/* Main */
 int main(void)
 {
-    int ret;
-    // O Mestre agora controla todos os estados
-    enum state current_state = STATE_VEHICLE_GREEN;
+printk("\n--- INICIANDO SIMULAÇÃO (Solução: Mutex por Hashi) ---\n");
 
-    /* 7.1. Configuração dos LEDs (via DT) */
-    if (!gpio_is_ready_dt(&led_red) || !gpio_is_ready_dt(&led_green)) {
-        LOG_ERR("Dispositivo de LED não está pronto."); return 0;
-    }
-    ret = gpio_pin_configure_dt(&led_red, GPIO_OUTPUT_INACTIVE);
-    if (ret < 0) return 0;
-    ret = gpio_pin_configure_dt(&led_green, GPIO_OUTPUT_INACTIVE);
-    if (ret < 0) return 0;
+/* 1. Inicializar os MUTEXES (hashis) */
+for (int i = 0; i < NUM_JANTADORES; i++) {
+k_mutex_init(&g_mutex_hashis[i]);
+}
+printk("[INIT] %d mutexes (hashis) inicializados.\n", NUM_JANTADORES);
 
-<<<<<<< HEAD
-    /* 7.2. Configuração da Porta A (PTA1 e PTA2) */
-=======
-    /* 7.2. Configuração do Botão (Manual, sem DT/Overlay) */
->>>>>>> 79cfe0154501f4a8131ffa3cb22fd4c64d497564
-    if (!device_is_ready(gpioa_dev)) {
-        LOG_ERR("Dispositivo GPIOA (PTA1/PTA2) não está pronto."); return 0;
-    }
+/* 2. Inicializar os JANTADORES (structs) */
+for (int i = 0; i < NUM_JANTADORES; i++) {
+g_jantadores[i].id = i;
+g_jantadores[i].nome = NOMES_JANTADORES[i];
+g_jantadores[i].refeicoes_feitas = 0;
+}
+printk("[INIT] %d jantadores inicializados.\n", NUM_JANTADORES);
 
-<<<<<<< HEAD
-    // Configura o pino PTA1 (Botão)
-    ret = gpio_pin_configure(gpioa_dev, BUTTON_PIN, (GPIO_INPUT | GPIO_PULL_UP));
-    if (ret < 0) { LOG_ERR("Falha ao configurar botão PTA1."); return 0; }
+/* 3. Criar thread monitora */
+static K_THREAD_STACK_DEFINE(monitor_stack, 1024);
+static struct k_thread monitor_thr;
+k_thread_create(&monitor_thr, monitor_stack,
+K_THREAD_STACK_SIZEOF(monitor_stack),
+thread_monitora, NULL, NULL, NULL,
+PRIORIDADE_JANTADOR - 1, 0, K_NO_WAIT);
+k_thread_name_set(&monitor_thr, "Monitor");
 
-    // Configura o pino PTA2 (Sinal Mestre)
-    ret = gpio_pin_configure(gpioa_dev, MASTER_SIGNAL_PIN, (GPIO_OUTPUT_INACTIVE)); 
-    if (ret < 0) { LOG_ERR("Falha ao configurar PTA2 como saída."); return 0; }
+/* 4. Criar threads dos jantadores */
+for (int i = 0; i < NUM_JANTADORES; i++) {
+k_thread_create(&threads_jantadores[i],
+stacks_jantadores[i], TAM_STACK,
+ciclo_de_vida_jantador,
+(void *)(intptr_t)i, NULL, NULL,
+PRIORIDADE_JANTADOR, 0, K_NO_WAIT);
+k_thread_name_set(&threads_jantadores[i], g_jantadores[i].nome);
+}
 
-    // Configura a interrupção do botão
-    ret = gpio_pin_interrupt_configure(gpioa_dev, BUTTON_PIN, GPIO_INT_EDGE_TO_ACTIVE);
-    if (ret < 0) { LOG_ERR("Falha ao configurar interrupção do botão."); return 0; }
-    
-=======
-    // Configura o pino PTA1 como entrada com pull-up interno
-    ret = gpio_pin_configure(gpioa_dev, BUTTON_PIN, (GPIO_INPUT | GPIO_PULL_UP));
-    if (ret < 0) {
-        LOG_ERR("Falha ao configurar botão PTA1.");
-        return 0;
-    }
-
-    // Configura a interrupção 
-    ret = gpio_pin_interrupt_configure(gpioa_dev, BUTTON_PIN, GPIO_INT_EDGE_TO_ACTIVE);
-    if (ret < 0) {
-        LOG_ERR("Falha ao configurar interrupção do botão.");
-        return 0;
-    }
->>>>>>> 79cfe0154501f4a8131ffa3cb22fd4c64d497564
-    gpio_init_callback(&button_cb_data, button_pressed_callback, BIT(BUTTON_PIN));
-    gpio_add_callback(gpioa_dev, &button_cb_data);
-
-    /* 7.3. Define o Estado Inicial */
-<<<<<<< HEAD
-    LOG_INF("Semáforo MESTRE (Reativo) Iniciado.");
-    
-    /* 7.4. Loop Principal (Máquina de Estados) */
-    while (1) {
-        
-        switch (current_state) {
-
-        case STATE_VEHICLE_GREEN:
-            // <-- TEMPO AJUSTADO AQUI -->
-            LOG_INF("Estado: Veículo VERDE (Pedestre Vermelho) por 3s (ou botão)");
-            gpio_pin_set_dt(&led_green, 0); // Pedestre VERDE apagado
-            gpio_pin_set_dt(&led_red, 1);   // Pedestre VERMELHO aceso
-            gpio_pin_set(gpioa_dev, MASTER_SIGNAL_PIN, 0); // Sinal LOW (Verde p/ Veículo)
-
-            k_sem_reset(&button_sem);
-            
-            // Espera por 3s OU pelo botão
-            ret = k_sem_take(&button_sem, K_SECONDS(3)); // <-- TEMPO AJUSTADO AQUI
-
-            if (ret == 0) {
-                LOG_INF("Botão pressionado! Interrompendo Veículo Verde.");
-            } else {
-                LOG_INF("Timeout (3s) do Veículo Verde.");
-            }
-            
-            current_state = STATE_VEHICLE_YELLOW;
-            break;
-
-        case STATE_VEHICLE_YELLOW:
-            // Tempo de Amarelo (1s)
-            LOG_INF("Estado: Veículo AMARELO (Pedestre Vermelho) por 1s");
-            gpio_pin_set_dt(&led_green, 0); // Pedestre VERDE apagado
-            gpio_pin_set_dt(&led_red, 1);   // Pedestre VERMELHO aceso
-            
-            // Sinal HIGH (Aviso de parada p/ Veículo)
-            gpio_pin_set(gpioa_dev, MASTER_SIGNAL_PIN, 1); 
-
-            k_sleep(K_SECONDS(1)); 
-            
-            current_state = STATE_PEDESTRIAN_GREEN;
-            break;
-
-        case STATE_PEDESTRIAN_GREEN:
-            // Tempo do Pedestre Verde (4s)
-            LOG_INF("Estado: Pedestre VERDE (Veículo Vermelho) por 4s");
-            gpio_pin_set_dt(&led_red, 0);   // Pedestre VERMELHO apagado
-            gpio_pin_set_dt(&led_green, 1); // Pedestre VERDE aceso
-            
-            // Mantém Sinal HIGH (Veículo deve estar Vermelho)
-            gpio_pin_set(gpioa_dev, MASTER_SIGNAL_PIN, 1);
-
-            k_sem_reset(&button_sem); // Ignora botões aqui
-
-            k_sleep(K_SECONDS(4));
-            
-            current_state = STATE_VEHICLE_GREEN; // Volta o ciclo
-            break;
-        }
-        
-=======
-    if (g_night_mode) {
-        LOG_INF("Semáforo Iniciado em MODO NOTURNO");
-        current_state = STATE_NIGHT_BLINK;
-        gpio_pin_set_dt(&led_green, 0); 
-    } else {
-        LOG_INF("Semáforo Iniciado em MODO NORMAL (Ciclo Automático)");
-        current_state = STATE_GREEN; // Inicia no Verde
-        gpio_pin_set_dt(&led_red, 0); // Garante que o azul comece apagado
-    }
-
-    /* 7.4. Loop Principal (Máquina de Estados) */
-    while (1) {
-        
-        // Checagem global de Modo Noturno a cada iteração
-        if (g_night_mode) {
-            if(current_state != STATE_NIGHT_BLINK) {
-                LOG_INF("Entrando no MODO NOTURNO.");
-                current_state = STATE_NIGHT_BLINK;
-                gpio_pin_set_dt(&led_green, 0); // Apaga verde
-                gpio_pin_set_dt(&led_red, 0); // Apaga azul (antes de piscar)
-            }
-        } else if (current_state == STATE_NIGHT_BLINK) {
-            // Saindo do modo noturno
-            LOG_INF("Saindo do MODO NOTURNO -> MODO NORMAL");
-            current_state = STATE_GREEN; // Volta ao ciclo normal
-        }
-
-
-        switch (current_state) {
-
-        case STATE_NIGHT_BLINK:
-            LOG_INF("Modo Noturno: led2 ON");
-            gpio_pin_set_dt(&led_red, 1);
-            k_sleep(K_SECONDS(1));
-            
-            if (g_night_mode) { // Checa de novo caso tenha mudado durante o sleep
-                LOG_INF("Modo Noturno: led2 OFF");
-                gpio_pin_set_dt(&led_red, 0);
-                k_sleep(K_SECONDS(1));
-            }
-            break;
-
-        // ***** INÍCIO DA ALTERAÇÃO *****
-        case STATE_GREEN:
-            LOG_INF("Ciclo: VERDE (led0) ON por 4s");
-            gpio_pin_set_dt(&led_red, 0);
-            gpio_pin_set_dt(&led_green, 1);
-            
-            // Dorme por 4s (Não pode ser interrompido pelo botão)
-            // A ISR do botão ainda vai disparar e dar k_sem_give(),
-            // mas esse semáforo será limpo no início do STATE_RED.
-            k_sleep(K_SECONDS(4)); 
-            
-            LOG_INF("Timeout de 4s (Verde). -> indo para led2 (Azul).");
-
-            // Só transiciona se não tiver entrado em modo noturno
-            if (!g_night_mode) {
-                gpio_pin_set_dt(&led_green, 0);
-                current_state = STATE_RED;
-            }
-            break;
-        // ***** FIM DA ALTERAÇÃO *****
-
-        case STATE_RED:
-            LOG_INF("Ciclo: led2 (Limpeza) ON por 4s (ou até botão)");
-            gpio_pin_set_dt(&led_green, 0);
-            gpio_pin_set_dt(&led_red, 1);
-            
-            // Limpa qualquer semáforo de botão pendente
-            // (Isso inclui cliques que ocorreram durante o STATE_GREEN)
-            k_sem_reset(&button_sem);
-
-            // Espera pelo semáforo (botão) por no MÁXIMO 4 segundos
-            ret = k_sem_take(&button_sem, K_SECONDS(4));
-
-            if (ret == 0) {
-                // ret == 0 -> Botão foi pressionado
-                LOG_INF("Botão pressionado no led2! Ativando delay de 1s...");
-                
-                // Delay de 1s APÓS ativação no vermelho/azul
-                k_sleep(K_SECONDS(1));
-
-                LOG_INF("Delay de 1s completo. -> indo para VERDE.");
-                
-            } else {
-                // ret != 0 -> Timeout de 4s esgotou
-                LOG_INF("Timeout de 4s (led2). -> indo para VERDE.");
-            }
-            
-            // Em ambos os casos (botão + delay OU timeout), o próximo estado é VERDE
-            if (!g_night_mode) {
-                gpio_pin_set_dt(&led_red, 0);
-                current_state = STATE_GREEN;
-            }
-            break;
-        }
-        
-        // Pequeno sleep para o scheduler
->>>>>>> 79cfe0154501f4a8131ffa3cb22fd4c64d497564
-        k_sleep(K_MSEC(10));
-    }
-    return 0;
+printk("\n--- Simulação em andamento ---\n");
+k_sleep(K_FOREVER);
+return 0;
 }
